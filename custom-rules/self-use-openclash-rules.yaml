@@ -59,3 +59,10 @@ payload:
   - DOMAIN,cpa-api.yang31.ccwu.cc
   - DOMAIN,cpa.yang31.ccwu.cc
   - DOMAIN-SUFFIX,yang31.ccwu.cc
+# Sepia / MGuo
+  - DOMAIN-SUFFIX,fqnovel.com
+  - DOMAIN-SUFFIX,snssdk.com
+  - DOMAIN-SUFFIX,hongguoduanju.com
+  - DOMAIN-SUFFIX,byteimg.com
+  - DOMAIN-SUFFIX,fqnovelpic.com
+  - DOMAIN-SUFFIX,bytecdn.cn
