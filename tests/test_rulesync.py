@@ -126,5 +126,96 @@ class FallbackScopeTest(unittest.TestCase):
             self._run_sync_group(boom)
 
 
+class DownloadIntegrityTest(unittest.TestCase):
+    url = 'https://example.invalid/rules.lsr'
+    complete = '# RuleCount：2\nDOMAIN,one.example\nDOMAIN,two.example'
+
+    def test_curl_rejects_200_with_failed_transport(self):
+        from unittest.mock import patch
+
+        for code in (18, 28, 35, 56):
+            with self.subTest(exitcode=code):
+                result = sync.subprocess.CompletedProcess(
+                    ['curl'], code, self.complete + '\n__CURL_META__200|text/plain|' + self.url, 'partial transfer',
+                )
+                with patch.object(sync.subprocess, 'run', return_value=result):
+                    with self.assertRaisesRegex(sync.FetchError, f'rc={code}'):
+                        sync.curl_once(self.url, 'ua', 'Accept: */*', True)
+
+    def test_curl_requires_full_http_response(self):
+        from unittest.mock import patch
+
+        for status in ('206', '403', '500', ''):
+            with self.subTest(status=status):
+                stdout = self.complete + ('\n__CURL_META__' + status + '|text/plain|' + self.url if status else '')
+                result = sync.subprocess.CompletedProcess(['curl'], 0, stdout, '')
+                with patch.object(sync.subprocess, 'run', return_value=result):
+                    with self.assertRaises(sync.FetchError):
+                        sync.curl_once(self.url, 'ua', 'Accept: */*', True)
+
+    def test_curl_preserves_complete_body_without_final_newline(self):
+        from unittest.mock import patch
+
+        result = sync.subprocess.CompletedProcess(
+            ['curl'], 0, self.complete + '\n__CURL_META__200|text/plain|' + self.url, '',
+        )
+        with patch.object(sync.subprocess, 'run', return_value=result):
+            body, _ = sync.curl_once(self.url, 'ua', 'Accept: */*', True)
+        self.assertEqual(body, self.complete)
+
+    def test_extra_download_time_is_scoped_to_global(self):
+        from unittest.mock import patch
+
+        for url, timeout in ((sync.LOON_REMOTE_SOURCES['Global'], '75'), (self.url, '20')):
+            result = sync.subprocess.CompletedProcess(
+                ['curl'], 0, self.complete + '\n__CURL_META__200|text/plain|' + url, '',
+            )
+            with patch.object(sync.subprocess, 'run', return_value=result) as call:
+                sync.curl_once(url, 'ua', 'Accept: */*', True)
+            args = call.call_args.args[0]
+            self.assertEqual(args[args.index('--max-time') + 1], timeout)
+
+    def test_curl_cffi_rejects_partial_http_response(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        resp = SimpleNamespace(status_code=206, headers={'content-type': 'text/plain'}, text=self.complete)
+        cffi = SimpleNamespace(requests=SimpleNamespace(get=lambda *_args, **_kwargs: resp))
+        with patch.dict(sys.modules, {'curl_cffi': cffi}):
+            with self.assertRaisesRegex(sync.FetchError, 'status=206'):
+                sync.curl_cffi_once(self.url, 'ua', 'Accept: */*')
+            resp.status_code = 200
+            self.assertEqual(sync.curl_cffi_once(self.url, 'ua', 'Accept: */*')[0], self.complete)
+
+    def test_loon_declared_count_rejects_truncated_200_body_and_fallback(self):
+        truncated = '# RuleCount：2\nDOMAIN,one.example\nDOMAI'
+        self.assertFalse(sync.looks_like_loon_rules(truncated))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'rules.lsr'
+            path.write_text(truncated, encoding='utf-8')
+            ok, stats = sync.existing_ok(path, 'loon_remote')
+        self.assertFalse(ok)
+        self.assertIn('declared 2', stats['reason'])
+
+    def test_loon_matching_count_and_legacy_headerless_lists_pass(self):
+        for text in (self.complete, self.complete.replace('：', ':').replace('\n', '\r\n'), 'DOMAIN,one.example'):
+            with self.subTest(text=text):
+                self.assertTrue(sync.looks_like_loon_rules(sync.normalize_text(text)))
+
+    def test_fetch_retries_after_short_200_then_returns_complete(self):
+        from unittest.mock import patch
+
+        truncated = '# RuleCount：2\nDOMAIN,one.example\nDO'
+        with (
+            patch.dict(sys.modules, {'curl_cffi': None}),
+            patch.dict(sync.os.environ, {'GITHUB_ACTIONS': 'false', 'RULESYNC_FORCE_FETCH_FAIL': '0'}),
+            patch.object(sync.time, 'sleep'),
+            patch.object(sync, 'curl_once', side_effect=[(truncated, 'HTTP 200'), (self.complete, 'HTTP 200')]) as curl,
+        ):
+            body, _ = sync.fetch_validated(self.url, 'ua', 'Accept: */*', sync.looks_like_loon_rules, 'loon_remote')
+        self.assertEqual(body, self.complete)
+        self.assertEqual(curl.call_count, 2)
+
+
 if __name__ == '__main__':
     unittest.main()

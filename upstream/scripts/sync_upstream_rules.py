@@ -325,12 +325,17 @@ def browser_headers(url: str, ua: str, accept_header: str) -> dict[str, str]:
     }
 
 
+def transfer_timeout(url: str) -> int:
+    # The Global list is larger than the other sources and may need longer on slow links.
+    return 75 if url == LOON_REMOTE_SOURCES['Global'] else 20
+
+
 def curl_once(url: str, ua: str, accept_header: str, http1: bool) -> tuple[str, str]:
     cmd = ['curl']
     if http1:
         cmd.append('--http1.1')
     cmd += [
-        '-L', '--compressed', '--connect-timeout', '8', '--max-time', '20',
+        '-L', '--compressed', '--connect-timeout', '8', '--max-time', str(transfer_timeout(url)),
         '-A', ua,
     ]
     for key, value in browser_headers(url, ua, accept_header).items():
@@ -339,12 +344,15 @@ def curl_once(url: str, ua: str, accept_header: str, http1: bool) -> tuple[str, 
     cmd += ['-sS', '-w', '\n__CURL_META__%{http_code}|%{content_type}|%{url_effective}', url]
     r = subprocess.run(cmd, cwd=ROOT, text=True, capture_output=True)
     stdout = r.stdout or ''
-    body, meta = stdout, f'curl rc={r.returncode}'
-    if '\n__CURL_META__' in stdout:
-        body, raw_meta = stdout.rsplit('\n__CURL_META__', 1)
-        meta = f'curl rc={r.returncode} meta={raw_meta.strip()}'
+    body, marker, raw_meta = stdout.rpartition('\n__CURL_META__')
+    raw_meta = raw_meta.strip() if marker else ''
+    status = raw_meta.partition('|')[0]
+    meta = f'curl rc={r.returncode} meta={raw_meta or "missing"}'
     if r.stderr.strip():
         meta += f' stderr={snippet(r.stderr)}'
+    # A failed transfer can leave a plausible prefix in stdout even after HTTP 200.
+    if r.returncode != 0 or status != '200':
+        raise FetchError(meta)
     return body, meta
 
 
@@ -353,8 +361,11 @@ def curl_cffi_once(url: str, ua: str, accept_header: str) -> tuple[str, str]:
 
     headers = browser_headers(url, ua, accept_header)
     headers['User-Agent'] = BROWSER_UA
-    r = requests.get(url, headers=headers, timeout=20, impersonate='chrome120')
-    return r.text, f'curl_cffi status={r.status_code} ctype={r.headers.get("content-type", "")}'
+    r = requests.get(url, headers=headers, timeout=transfer_timeout(url), impersonate='chrome120')
+    meta = f'curl_cffi status={r.status_code} ctype={r.headers.get("content-type", "")}'
+    if r.status_code != 200:
+        raise FetchError(meta)
+    return r.text, meta
 
 
 def fetch_validated(url: str, ua: str, accept_header: str, validator: Callable[[str], bool], kind: str) -> tuple[str, str]:
@@ -433,10 +444,19 @@ def looks_like_payload(text: str) -> bool:
     return payload_rule_lines(text) > 0
 
 
+def loon_validation_error(text: str, rule_lines: int) -> str | None:
+    if has_bad_marker(text) or not rule_lines:
+        return 'missing loon rules or blocked html'
+    # Compare only an explicit header; older and third-party lists may not have one.
+    header = '\n'.join(text.split('\n', 12)[:12]).lstrip('\ufeff')
+    declared = re.search(r'^[ \t]*#[ \t]*RuleCount[ \t]*[:：][ \t]*([0-9]{1,9})[ \t]*$', header, re.M)
+    if declared and int(declared[1]) != rule_lines:
+        return f'loon RuleCount mismatch: declared {declared[1]}, got {rule_lines}'
+    return None
+
+
 def looks_like_loon_rules(text: str) -> bool:
-    if has_bad_marker(text):
-        return False
-    return loon_rule_lines(text) > 0
+    return loon_validation_error(text, loon_rule_lines(text)) is None
 
 
 def validate_text(text: str, kind: str) -> tuple[bool, dict]:
@@ -453,8 +473,9 @@ def validate_text(text: str, kind: str) -> tuple[bool, dict]:
         reason = 'ok' if ok else 'missing payload/rules or blocked html'
     else:
         stats['rule_lines'] = loon_rule_lines(text)
-        ok = looks_like_loon_rules(text)
-        reason = 'ok' if ok else 'missing loon rules or blocked html'
+        err = loon_validation_error(text, stats['rule_lines'])
+        ok = err is None
+        reason = err or 'ok'
     stats['reason'] = reason
     return ok, stats
 
