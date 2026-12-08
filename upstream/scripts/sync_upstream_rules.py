@@ -41,7 +41,6 @@ LOON_REMOTE_SOURCES = {  # NEW_BATCH_2026_10
     'PrimeVideo': 'https://rule.kelee.one/Loon/PrimeVideo.lsr',
     'DiscoveryPlus': 'https://rule.kelee.one/Loon/DiscoveryPlus.lsr',
     'Bahamut': 'https://rule.kelee.one/Loon/Bahamut.lsr',
-    'Emby': 'https://rule.kelee.one/Loon/Emby.lsr',
     'Telegram': 'https://rule.kelee.one/Loon/Telegram.lsr',
     'Twitter': 'https://rule.kelee.one/Loon/Twitter.lsr',
     'Facebook': 'https://rule.kelee.one/Loon/Facebook.lsr',
