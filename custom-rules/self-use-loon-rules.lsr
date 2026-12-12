@@ -65,3 +65,8 @@ DOMAIN-SUFFIX,hongguoduanju.com
 DOMAIN-SUFFIX,byteimg.com
 DOMAIN-SUFFIX,fqnovelpic.com
 DOMAIN-SUFFIX,bytecdn.cn
+
+#tailscale
+DOMAIN-SUFFIX, tailscale.com
+DOMAIN-SUFFIX, tailscale.io
+DOMAIN-SUFFIX, ts.net
