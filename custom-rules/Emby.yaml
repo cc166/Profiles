@@ -33,10 +33,11 @@ payload:
 #ai
   - DOMAIN,ps.air-outer.com  #angentrouter
   - DOMAIN,api.xingchiapi.com  #xinchiapi
-  - DOMAIN,freegg.app #freegg
-  - DOMAIN,api.tokenrouter.com #tokenrouter
+  - DOMAIN,freegg.app  #freegg
+  - DOMAIN,api.tokenrouter.com  #tokenrouter
   - DOMAIN,bansos.gratis  #BG
-  - DOMAIN,api.keyruo.com #keyruo
+  - DOMAIN,api.keyruo.com  #keyruo
 
 
   - DOMAIN,embyplayer.top  #银河列车
+  - DOMAIN-SUFFIX,melonapi.online  #melon
