@@ -37,7 +37,5 @@ payload:
   - DOMAIN,api.tokenrouter.com  #tokenrouter
   - DOMAIN,bansos.gratis  #BG
   - DOMAIN,api.keyruo.com  #keyruo
-
-
-  - DOMAIN,embyplayer.top  #银河列车
   - DOMAIN-SUFFIX,melonapi.online  #melon
+  - DOMAIN,embyplayer.top  #银河列车
