@@ -14,6 +14,7 @@ import time
 from hashlib import sha256
 from pathlib import Path
 from typing import Callable
+from urllib.parse import urlsplit
 
 sys.path.insert(0, str(Path(__file__).parent))
 from config import CLASH_RULES, CORE_FROM_LOON, UA_CLASH, UA_LOON  # noqa: E402
@@ -111,12 +112,28 @@ BROWSER_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTM
 BAD_MARKERS = ('<!doctype html', '<html', 'just a moment', 'cf-chl', 'forbidden', 'access denied')
 
 
+# Only known transient failures qualify for a single, delayed retry. Never
+# classify failures by searching an untrusted response body or error string.
+TRANSIENT_CODES = {
+    'timeout', 'curl5', 'curl6', 'curl7', 'curl16', 'curl18', 'curl28', 'curl35',
+    'curl52', 'curl55', 'curl56', 'curl92',
+    'HTTP408', 'HTTP500', 'HTTP502', 'HTTP503', 'HTTP504',
+    'HTTP520', 'HTTP521', 'HTTP522', 'HTTP523', 'HTTP524',
+}
+RETRY_DELAY = 30
+RETRY_BUDGET = 120
+
+
 class FetchError(RuntimeError):
     """The upstream could not be fetched or failed its content check.
 
     Only this class (and RuleContentError) may fall back to last-known-good content;
     local IO bugs and programming errors must abort the run instead of hiding as flakiness.
     """
+
+    def __init__(self, message: str, *codes: str):
+        super().__init__(message)
+        self.codes = codes or ('fetch',)
 
 
 class RuleContentError(RuntimeError):
@@ -351,7 +368,10 @@ def curl_once(url: str, ua: str, accept_header: str, http1: bool) -> tuple[str, 
         meta += f' stderr={snippet(r.stderr)}'
     # A failed transfer can leave a plausible prefix in stdout even after HTTP 200.
     if r.returncode != 0 or status != '200':
-        raise FetchError(meta)
+        codes = [f'curl{r.returncode}'] if r.returncode else []
+        if status != '200' and re.fullmatch('[1-5][0-9]{2}', status):
+            codes.append(f'HTTP{status}')
+        raise FetchError(meta, *codes)
     return body, meta
 
 
@@ -360,14 +380,24 @@ def curl_cffi_once(url: str, ua: str, accept_header: str) -> tuple[str, str]:
 
     headers = browser_headers(url, ua, accept_header)
     headers['User-Agent'] = BROWSER_UA
-    r = requests.get(url, headers=headers, timeout=transfer_timeout(url), impersonate='chrome120')
+    try:
+        r = requests.get(url, headers=headers, timeout=transfer_timeout(url), impersonate='chrome120')
+    except Exception as exc:
+        # Use the optional client's typed libcurl error, not its exception text.
+        rc = getattr(exc, 'code', None)
+        if isinstance(rc, int) and 0 < rc < 1000:
+            raise FetchError(str(exc), f'curl{int(rc)}') from exc
+        if isinstance(exc, TimeoutError):
+            raise FetchError(str(exc), 'timeout') from exc
+        raise
     meta = f'curl_cffi status={r.status_code} ctype={r.headers.get("content-type", "")}'
     if r.status_code != 200:
-        raise FetchError(meta)
+        raise FetchError(meta, f'HTTP{r.status_code}')
     return r.text, meta
 
 
-def fetch_validated(url: str, ua: str, accept_header: str, validator: Callable[[str], bool], kind: str) -> tuple[str, str]:
+def fetch_validated(url: str, ua: str, accept_header: str, validator: Callable[[str], bool], kind: str,
+                    *, delayed: bool = False) -> tuple[str, str]:
     if os.environ.get('RULESYNC_FORCE_FETCH_FAIL') == '1':
         raise FetchError('forced fetch failure for fallback validation')
 
@@ -392,19 +422,27 @@ def fetch_validated(url: str, ua: str, accept_header: str, validator: Callable[[
     if any(host in url for host in KEELE_HOSTS):
         strategies.append((f'curl-http1.1/egern-fallback/{UA_EGERN}', lambda: curl_once(url, UA_EGERN, accept_header, True)))
 
+    if delayed:
+        # Reuse the original request and all normal validation, not the fallback chain.
+        strategies = [('delayed', lambda: curl_once(url, ua, accept_header, True))]
+    codes: list[str] = []
     for idx, (method, fn) in enumerate(strategies, 1):
         if idx > 1:
             time.sleep(min(3, idx * 0.5) + random.uniform(0, 0.5))
         try:
             text, meta = fn()
         except Exception as exc:
+            if delayed and not isinstance(exc, (FetchError, UnicodeDecodeError)):
+                raise
+            codes.extend(exc.codes if isinstance(exc, FetchError) else ('fetch',))
             errors.append(f'{method}: {exc.__class__.__name__}: {exc}')
             continue
         text = normalize_text(text)
         if text.strip() and validator(text):
             return text, method
+        codes.append('invalid')
         errors.append(f'{method}: invalid ({meta}) head={snippet(text)}')
-    raise FetchError(' || '.join(errors[-6:]))
+    raise FetchError(' || '.join(errors[-6:]), *dict.fromkeys(codes))
 
 
 def has_bad_marker(text: str) -> bool:
@@ -511,6 +549,8 @@ def sync_group(
     accept_header: str,
     validator: Callable[[str], bool],
     stage_root: Path,
+    *,
+    delayed: bool = False,
 ) -> dict:
     section = {'ok': [], 'failed': [], 'kept': [], 'source': {}, 'status': {}, 'checks': {}}
     stage_dir = stage_root / out_dir.relative_to(ROOT)
@@ -519,7 +559,7 @@ def sync_group(
         path = out_dir / f'{rule_name}{suffix}'
         stage_path = stage_dir / f'{rule_name}{suffix}'
         try:
-            text, method = fetch_validated(url, ua, accept_header, validator, kind)
+            text, method = fetch_validated(url, ua, accept_header, validator, kind, delayed=delayed)
             dropped: dict[str, int] = {}
             if kind == 'core':
                 text, dropped = sanitize_core_text(text)
@@ -564,9 +604,46 @@ def sync_group(
                 'path': rel,
                 'url': url,
                 'error': str(exc),
+                'codes': exc.codes if isinstance(exc, FetchError) else ('validation',),
                 'kept_last_good': kept,
             })
     return section
+
+
+def sync_remote(stage_root: Path) -> dict:
+    groups = {
+        'loon_remote': (LOON_REMOTE_SOURCES, LOON_DIR, '.lsr', UA_LOON, 'Accept: text/plain,*/*;q=0.9', looks_like_loon_rules),
+        'core': (CLASH_RULES, CORE_DIR, '.yaml', UA_CLASH, 'Accept: application/yaml,text/yaml,*/*;q=0.9', looks_like_payload),
+    }
+    report = {kind: sync_group(kind, *args, stage_root) for kind, args in groups.items()}
+    pending = [(kind, row) for kind in groups for row in report[kind]['failed']
+               if row['codes'] and set(row['codes']) <= TRANSIENT_CODES]
+    if not pending:
+        return report
+
+    # One shared cooldown. Keep the already verified fallback if out of time.
+    time.sleep(RETRY_DELAY)
+    deadline = time.monotonic() + RETRY_BUDGET
+    retries = report['delayed'] = []
+    for kind, row in pending:
+        name, url = row['name'], row['url']
+        item = {'kind': kind, 'name': name, 'codes': row['codes'], 'result': 'budget'}
+        retries.append(item)
+        if time.monotonic() + transfer_timeout(url) > deadline:
+            continue
+        outcome = sync_group(kind, {name: url}, *groups[kind][1:], stage_root, delayed=True)
+        item['result'] = 'recovered' if outcome['ok'] else 'failed'
+        # Replace exactly one result, including its fallback and validation metadata.
+        section = report[kind]
+        section['failed'].remove(row)
+        if row['kept_last_good']:
+            section['kept'].remove(name)
+        for key in ('ok', 'failed', 'kept'):
+            section[key].extend(outcome[key])
+        for key in ('source', 'status', 'checks'):
+            section[key].pop(name, None)
+            section[key].update(outcome[key])
+    return report
 
 
 def sync_derived_core(mapping: dict[str, str], core_section: dict, stage_root: Path) -> None:
@@ -668,6 +745,23 @@ def publish_stage(stage_root: Path) -> list[str]:
     return pruned
 
 
+def failure_digest(report: dict) -> str:
+    """Bounded log detail: use manifest labels and codes, never raw errors or URLs."""
+    groups: dict[str, list[str]] = {}
+    for label, key, sources in (('Core', 'core', CLASH_RULES), ('Loon', 'loon_remote', LOON_REMOTE_SOURCES)):
+        for row in report[key]['failed']:
+            name = row['name']
+            if key == 'core' and name in CORE_FROM_LOON:
+                host, reason = 'derived', 'conversion'
+            else:
+                host = urlsplit(sources.get(name, '')).hostname or 'other'
+                reason = '/'.join(c for c in row.get('codes', ())
+                                  if re.fullmatch(r'HTTP[0-9]{3}|curl[0-9]{1,3}|timeout|invalid|validation|fetch', c)) or 'unknown'
+            groups.setdefault(f'{label} {host} {reason}', []).append(name if host != 'other' else '?')
+    text = '; '.join(f'{tag} x{len(names)}: {",".join(names)}' for tag, names in groups.items())
+    return text if len(text) <= 720 else text[:717] + '...'
+
+
 def summarize(report: dict) -> dict:
     core = report['core']
     loon = report['loon_remote']
@@ -731,8 +825,10 @@ def main() -> int:
                 'schedule_hint': 'external scheduler; run upstream/scripts/local_sync_and_push.py',
             }
         }
-        report['loon_remote'] = sync_group('loon_remote', LOON_REMOTE_SOURCES, LOON_DIR, '.lsr', UA_LOON, 'Accept: text/plain,*/*;q=0.9', looks_like_loon_rules, stage_root)
-        report['core'] = sync_group('core', CLASH_RULES, CORE_DIR, '.yaml', UA_CLASH, 'Accept: application/yaml,text/yaml,*/*;q=0.9', looks_like_payload, stage_root)
+        report.update(sync_remote(stage_root))
+        if 'delayed' in report:
+            results = [item['result'] for item in report['delayed']]
+            print(f"[retry] recovered={results.count('recovered')} failed={results.count('failed')} skipped={results.count('budget')}")
         sync_derived_core(CORE_FROM_LOON, report['core'], stage_root)
         summary = summarize(report)
         print(json.dumps(summary, ensure_ascii=False))
@@ -740,6 +836,7 @@ def main() -> int:
         failed_count = summary['core_failed'] + summary['loon_failed']
         if summary['hard_failed'] or (failed_count and not allow_kept):
             write_json(FAILED_REPORT_PATH, report)
+            print('[sources]', failure_digest(report), file=sys.stderr)
             print(f'upstream sync did not pass gate; published files unchanged; diagnostics: {FAILED_REPORT_PATH}', file=sys.stderr)
             return 1
 
