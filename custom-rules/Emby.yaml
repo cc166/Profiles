@@ -31,12 +31,14 @@ payload:
 #sherk
   - DOMAIN,public.shrekmedia.org
 #ai
-  - DOMAIN-SUFFIX,ps.air-outer.com  #angentrouter
-  - DOMAIN-SUFFIX,xingchiapi.com  #xinchiapi
-  - DOMAIN-SUFFIX,freegg.app  #freegg
-  - DOMAIN-SUFFIX,tokenrouter.com  #tokenrouter
-  - DOMAIN-SUFFIX,bansos.gratis  #BG
+  - DOMAIN-SUFFIX,ps.air-outer.com
+  - DOMAIN-SUFFIX,xingchiapi.com
+  - DOMAIN-SUFFIX,freegg.app
+  - DOMAIN-SUFFIX,tokenrouter.com
+  - DOMAIN-SUFFIX,bansos.gratis
   - DOMAIN-SUFFIX,keyruo.com
-  - DOMAIN-SUFFIX,melonapi.online  #melon
-  - DOMAIN,embyplayer.top  #银河列车
-  - DOMAIN-SUFFIX,melon.su  #melo
+  - DOMAIN-SUFFIX,melonapi.online
+  - DOMAIN-SUFFIX,melon.su
+#银河列车
+  - DOMAIN,embyplayer.top
+
